@@ -44,7 +44,7 @@ async def adopt_before_restore(authority, sid, *, tracked=True):
     """Commit *sid*'s due catch-up in a worker, so the restore that follows only reads.
 
     ``tracked=False``: an authority still being built, not yet published for retirement to join."""
-    receipt = _due(authority, sid)
+    receipt = await asyncio.to_thread(_due, authority, sid)
     if receipt is None:
         return
     write = partial(_adopt, authority, sid, receipt)
@@ -61,7 +61,9 @@ async def adopt_before_restore(authority, sid, *, tracked=True):
 async def adopt_local_compressions(authority):
     """Boot and hot-profile recovery: every receipt's due catch-up, before ``recover_local_sessions``."""
     from gateway.session_local_recovery import local_receipt_ids
-    for sid in local_receipt_ids(authority):
+    # The boot query can scan large receipt payloads; hot-serving a profile
+    # shares this loop with every already connected client.
+    for sid in await asyncio.to_thread(local_receipt_ids, authority):
         await adopt_before_restore(authority, sid, tracked=False)
 
 

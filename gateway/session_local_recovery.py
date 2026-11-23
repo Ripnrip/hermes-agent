@@ -422,10 +422,12 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
 # The receipts boot restores: an open row (or one compressed away, for its catch-up), unsettled input
 # or a stored close. An ended session keeps its receipt and stays resumable; ``authorize`` restores it
 # on first touch, so the live registry no longer grows with every session ever opened (#143547 LC-36).
+# GLOB, not LIKE: LIKE is case-insensitive and cannot use the state_meta key index,
+# so boot parsed every row, including the multi-megabyte admission-result blobs.
 _BOOT_RECEIPTS_SQL = (
     "SELECT m.key FROM state_meta m LEFT JOIN sessions s "
     "ON s.id = CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END "
-    "WHERE m.key LIKE ? AND (s.ended_at IS NULL OR s.end_reason = 'compression' "
+    "WHERE m.key GLOB ? AND (s.ended_at IS NULL OR s.end_reason = 'compression' "
     "OR EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id = substr(m.key, ?) "
     "AND a.status IN ('queued','started','unknown')) "
     "OR EXISTS (SELECT 1 FROM state_meta c WHERE c.key = ? || substr(m.key, ?)))")
@@ -465,17 +467,91 @@ def release_handed_off_receipts(db, *, epoch):
             'Local session %s was handed off to %s (row %s); released its local receipt', owner, source, target)
 
 
+def _disk_bytes_read():
+    """Bytes this process has read from disk, or None if the kernel will not say.
+
+    resource.ru_inblock stays 0 on this macOS, so the lease uses proc_pid_rusage.
+    """
+    import ctypes
+    import os
+    class _RUsageV2(ctypes.Structure):
+        _fields_ = [
+            ("ri_uuid", ctypes.c_uint8 * 16),
+            ("ri_user_time", ctypes.c_uint64),
+            ("ri_system_time", ctypes.c_uint64),
+            ("ri_pkg_idle_wkups", ctypes.c_uint64),
+            ("ri_interrupt_wkups", ctypes.c_uint64),
+            ("ri_pageins", ctypes.c_uint64),
+            ("ri_wired_size", ctypes.c_uint64),
+            ("ri_resident_size", ctypes.c_uint64),
+            ("ri_phys_footprint", ctypes.c_uint64),
+            ("ri_proc_start_abstime", ctypes.c_uint64),
+            ("ri_proc_exit_abstime", ctypes.c_uint64),
+            ("ri_child_user_time", ctypes.c_uint64),
+            ("ri_child_system_time", ctypes.c_uint64),
+            ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+            ("ri_child_interrupt_wkups", ctypes.c_uint64),
+            ("ri_child_pageins", ctypes.c_uint64),
+            ("ri_child_elapsed_abstime", ctypes.c_uint64),
+            ("ri_diskio_bytesread", ctypes.c_uint64),
+            ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ]
+    try:
+        buf = _RUsageV2()
+        rc = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(
+            os.getpid(), 2, ctypes.byref(buf))
+    except (OSError, AttributeError):
+        return None
+    if rc != 0:
+        return None
+    return int(buf.ri_diskio_bytesread)
+
+
 def local_receipt_ids(authority):
+    """Ids of local policy receipts the boot still has to restore.
+
+    The GLOB range uses the state_meta key index, then each matching value is
+    an overflow blob. Under memory pressure those preads take minutes and
+    almost no CPU. The startup watchdog treats that as a deadlock after three
+    CPU-fallback extensions and exits 75. A side thread renews a phase lease
+    only while the process disk-read counter is still climbing, so a thread
+    parked on a futex with no I/O can still trip the watchdog.
+    `hermes update` overwrites this file.
+    """
+    import threading
     from gateway.session_viewer_close import CLOSE_PREFIX
+    from hermes_startup_watchdog import report_startup_progress
     start = len(POLICY_PREFIX) + 1
-    with authority.db._read_ctx() as conn:
-        return [row[0][len(POLICY_PREFIX):] for row in conn.execute(
-            _BOOT_RECEIPTS_SQL, (POLICY_PREFIX + '%', start, CLOSE_PREFIX, start))]
+    stop = threading.Event()
+
+    def _beat():
+        # 💓 Keep the lease honest: renew only when bytes are actually moving.
+        last = _disk_bytes_read()
+        while not stop.wait(30):
+            current = _disk_bytes_read()
+            if current is not None and last is not None and current > last:
+                report_startup_progress(180.0, phase="local_receipt_ids")
+            if current is not None:
+                last = current
+
+    report_startup_progress(180.0, phase="local_receipt_ids")
+    beater = threading.Thread(target=_beat, name="local-receipt-lease", daemon=True)
+    beater.start()
+    try:
+        with authority.db._read_ctx() as conn:
+            return [row[0][len(POLICY_PREFIX):] for row in conn.execute(
+                _BOOT_RECEIPTS_SQL, (POLICY_PREFIX + '*', start, CLOSE_PREFIX, start))]
+    finally:
+        stop.set()
 
 
-def recover_local_sessions(authority, *, schedule=False):
+def recover_local_sessions(authority, *, schedule=False, receipt_ids=None):
     orphans = []
-    for sid in local_receipt_ids(authority):
+    # Callers on the event loop pass ids they already read via asyncio.to_thread.
+    # The scan itself is the multi-minute overflow pread; doing it on the loop
+    # misses liveness probes and the shutdown watchdog exits 75.
+    ids = local_receipt_ids(authority) if receipt_ids is None else receipt_ids
+    for sid in ids:
         try:
             ref = restore_local_session(authority, sid)
             pending = list_session_admissions(authority.db, session_id=sid)
