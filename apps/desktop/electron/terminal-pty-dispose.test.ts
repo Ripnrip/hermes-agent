@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 
 import { test, vi } from 'vitest'
 
@@ -51,10 +52,13 @@ function makeFakePty(): FakePty {
 }
 
 function makeSender(id: number) {
+  const events = new EventEmitter()
   return {
     id,
     isDestroyed: () => false,
-    once: vi.fn(),
+    once: events.once.bind(events),
+    removeListener: events.removeListener.bind(events),
+    listenerCount: events.listenerCount.bind(events),
     send: vi.fn()
   }
 }
@@ -124,11 +128,12 @@ test('an exited shell releases its PTY handle without waiting for tab dispose', 
 })
 
 test('explicit dispose kills the PTY and drops the session', async () => {
-  const { fake, session } = await startSession()
+  const { fake, sender, session } = await startSession()
 
   const dispose = handles.map.get('hermes:terminal:dispose') as (event: unknown, id: string) => boolean
 
   assert.equal(dispose({}, session.id), true)
+  assert.equal(sender.listenerCount('destroyed'), 0)
   assert.equal(fake.pty.kill.mock.calls.length >= 1, true)
 
   const write = handles.map.get('hermes:terminal:write') as (event: unknown, id: string, data: string) => boolean

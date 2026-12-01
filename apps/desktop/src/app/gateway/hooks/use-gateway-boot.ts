@@ -136,6 +136,7 @@ import { useLauncherTransitions } from './use-launcher-transitions'
 // flaps, sleep/wake, Wi‑Fi blips that self-heal in 1–3 minutes — never even
 // toast. Chat stays readable/draftable the whole time either way.
 const RECONNECT_ESCALATE_AFTER_MS = 300_000
+const AUTO_RECONNECT_BUDGET_MS = 30_000
 
 // Bound for the sleep/wake liveness probe (see reconnectNow): long enough to
 // ride out a busy-but-healthy backend's scheduling jitter, short enough that a
@@ -706,21 +707,23 @@ export function useGatewayBoot({
             reconnectFailingSince = Date.now()
           }
 
-          if (Date.now() - reconnectFailingSince >= RECONNECT_ESCALATE_AFTER_MS && !escalated) {
-            escalated = true
-            // Non-blocking: chat stays readable/draftable while we keep retrying.
-            // Settings / Gateway menu remain reachable without a modal lockout.
-            notify({
-              kind: 'warning',
-              title: translateNow('boot.errors.gatewayConnectionLost'),
-              message: translateNow('boot.errors.gatewayConnectionLostDetail'),
-              durationMs: 0,
-              action: {
-                label: translateNow('boot.errors.reconnectNow'),
-                onClick: () => void reconnectGateway().catch(() => undefined)
-              },
-              secondaryAction: RECOVERY_ACTIONS.openGateways()
-            })
+          if (Date.now() - reconnectFailingSince >= AUTO_RECONNECT_BUDGET_MS) {
+            if (!escalated) {
+              escalated = true
+              notify({
+                kind: 'warning',
+                title: translateNow('boot.errors.gatewayConnectionLost'),
+                message: translateNow('boot.errors.gatewayConnectionLostDetail'),
+                durationMs: 0,
+                action: {
+                  label: translateNow('boot.errors.reconnectNow'),
+                  onClick: () => void reconnectGateway().catch(() => undefined)
+                },
+                secondaryAction: RECOVERY_ACTIONS.openGateways()
+              })
+            }
+
+            return
           }
 
           scheduleReconnect(manual)

@@ -45,6 +45,7 @@ import type { Session } from 'electron'
 
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
 import { HERMES_API_EXPECTED_404 } from './api-expected-404'
+import { isQuietBackendFailure, quietFailureSentinel, rememberQuietFailure } from './quiet-backend-failure'
 import {
   destroyKeepaliveAgents,
   htmlResponseError,
@@ -10275,6 +10276,12 @@ async function ensureRegistryBackend(
   }
 
   const key = backendScopeKey(id, profile)
+  const cooled = cooledUnreachableBackend(key)
+
+  if (cooled) {
+    throw cooled
+  }
+
   const existing = backendPool.get(key)
 
   // One remote `hermes serve` per SSH host: a named profile rides the default backend when it can.
@@ -10336,6 +10343,7 @@ async function ensureRegistryBackend(
     source.kind === 'ssh' ? resolveRegistryEffectiveFingerprint() : null,
     managedUpdateCorrelation
   ).catch(error => {
+    noteUnreachableBackend(key, error)
     forgetFailedPoolEntry(key, entry)
     throw error
   })
@@ -13518,12 +13526,52 @@ function createWindow() {
   })
 }
 
+const UNREACHABLE_BACKEND_MS = 60_000
+const unreachableBackendUntil = new Map<string, { until: number, message: string }>()
+
+function noteUnreachableBackend(key: string, error: unknown): void {
+  if (!isQuietBackendFailure(error)) {
+    return
+  }
+
+  unreachableBackendUntil.set(key, {
+    until: Date.now() + UNREACHABLE_BACKEND_MS,
+    message: error instanceof Error ? error.message : String(error)
+  })
+}
+
+function cooledUnreachableBackend(key: string): Error | null {
+  const hit = unreachableBackendUntil.get(key)
+
+  if (!hit) {
+    return null
+  }
+
+  if (Date.now() >= hit.until) {
+    unreachableBackendUntil.delete(key)
+
+    return null
+  }
+
+  return new Error(hit.message)
+}
+
+function quietConnectionFailure(error: unknown): Record<string, string> {
+  if (!isQuietBackendFailure(error)) {
+    throw error
+  }
+
+  rememberQuietFailure(line => rememberLog(line), error)
+
+  return quietFailureSentinel(error)
+}
+
 ipcMain.handle('hermes:connection', async (event, profile) => {
   const source = windowConnectionRoutes.get(event.sender.id) ?? null
   const route = resolveDesktopConnectionRequest(profile, source, primaryProfileKey())
 
   // A profile-less request follows the primary even though the route carries its name.
-  return connectDesktopProfileRoute(route, event.sender, desktopConnectionRequestInheritsPrimary(profile, source))
+  return connectDesktopProfileRoute(route, event.sender, desktopConnectionRequestInheritsPrimary(profile, source)).catch(quietConnectionFailure)
 })
 
 async function connectDesktopProfileRoute(route: DesktopProfileRoute, sender?: Electron.WebContents, inherits = false) {
@@ -13576,7 +13624,7 @@ ipcMain.handle('hermes:connection:for', async (event, payload) => {
   const registry = readDesktopConnectionsRegistry()
   const id = registryDialConnectionId(connectionId, registry.primary)
 
-  return connectDesktopProfileRoute({ connectionId: id, profile: String(profile ?? '').trim() || 'default' }, event.sender)
+  return connectDesktopProfileRoute({ connectionId: id, profile: String(profile ?? '').trim() || 'default' }, event.sender).catch(quietConnectionFailure)
 })
 
 const windowConnectionRoutes = new WindowConnectionRouteRegistry()
@@ -15725,6 +15773,15 @@ ipcMain.handle('hermes:api', async (_event, request) => {
     // failure still rejects and still logs in full.
     if (isNotFoundApiError(error)) {
       return { [HERMES_API_EXPECTED_404]: String((error as any)?.message ?? error) }
+    }
+
+    // Same Electron rule as the expected 404: a stalled control socket or an
+    // unreachable saved SSH host is retried by the renderer. Rejecting prints a
+    // stack on every poll. Resolve the sentinel; preload restores the Error.
+    if (isQuietBackendFailure(error)) {
+      rememberQuietFailure(line => rememberLog(line), error)
+
+      return quietFailureSentinel(error)
     }
 
     // Persist the failure (full stack) before the rejection crosses to the

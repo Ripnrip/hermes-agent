@@ -31,6 +31,19 @@ function resolveProbeTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
 
 const PROBE_TIMEOUT_MS = resolveProbeTimeoutMs()
 
+/** Cap on the timeout-retry budget, so HERMES_PROBE_TIMEOUT_MS=120000 cannot
+ *  stall startup for six minutes on a wedged interpreter. */
+const PROBE_RETRY_BUDGET_CAP_MS = 60_000
+
+/**
+ * Wall-clock budget for retrying probe timeouts: three attempts at the
+ * configured timeout, capped. Timeouts (not exit codes) are the only failures
+ * worth another try -- see execProbe.
+ */
+function probeRetryBudgetMs(timeout: number): number {
+  return Math.max(timeout, Math.min(timeout * 3, PROBE_RETRY_BUDGET_CAP_MS))
+}
+
 function isTimeoutError(err: unknown): boolean {
   if (!err || typeof err !== 'object') {
     return false
@@ -90,15 +103,26 @@ async function execProbe(
       })
     })
 
-  try {
-    await run()
-  } catch (err) {
-    if (!isTimeoutError(err)) {
-      throw err
-    }
+  // A timeout is ambiguous: the child may be wedged, or the machine may simply
+  // be loaded (a cold import during a heavy boot, an AV scan, a busy gateway).
+  // Reading the second one as proof the runtime is broken sends the desktop
+  // into first-launch bootstrap — which cannot succeed on a checkout whose
+  // branch was never published upstream (raw.githubusercontent 404), so the
+  // user gets a hard install failure instead of their working runtime.
+  // Retry timeouts until this budget is spent; real failures (ENOENT, a
+  // non-zero exit) still fail closed on the first attempt.
+  const deadline: number = Date.now() + probeRetryBudgetMs(options.timeout)
 
-    // One cold-cache / AV miss should not force hermes-setup --update (#61764).
-    await run()
+  for (;;) {
+    try {
+      await run()
+
+      return
+    } catch (err) {
+      if (!isTimeoutError(err) || Date.now() + options.timeout > deadline) {
+        throw err
+      }
+    }
   }
 }
 
