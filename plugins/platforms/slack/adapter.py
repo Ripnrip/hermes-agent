@@ -1789,7 +1789,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # Reset so a reconnect with dropped/rotated tokens carries no stale identities.
             self._bot_user_id = self._bot_display_name = None
             self._team_clients, self._team_bot_user_ids, self._team_bot_names = {}, {}, {}
+            # name= is load-bearing: without it slack_bolt's AsyncApp.__init__ falls back to
+            # ``inspect.stack()[1].filename`` (async_app.py), which walks every frame doing
+            # filesystem exists() calls ON the event loop. Under disk contention that stalls the
+            # loop for minutes, the liveness watchdog misses 3 probes and exit-75 crash-loops the
+            # gateway (so :8642 never serves and the Clawket bridge stays degraded). An explicit
+            # name short-circuits the ``name or inspect.stack()`` expression entirely.
             self._app = AsyncApp(
+                name="hermes-slack",
                 token=bot_tokens[0], client=self._new_web_client(bot_tokens[0], proxy_url),
                 before_authorize=_slack_per_request_proxy_middleware(proxy_url))
             _apply_slack_proxy(self._app.client, proxy_url)
