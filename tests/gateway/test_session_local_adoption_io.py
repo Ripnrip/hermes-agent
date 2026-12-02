@@ -25,7 +25,6 @@ async def test_boot_receipt_reads_run_off_owner_loop_with_profile_context(monkey
         assert threading.get_ident() != owner, 'receipt validation blocked the owner loop'
         assert profile.get() == 'served-profile'
         seen.append(sid)
-        return None
 
     monkeypatch.setattr(recovery, 'local_receipt_ids', read_ids)
     monkeypatch.setattr(adoption, '_due', due)
